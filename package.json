@@ -1,6 +1,6 @@
 {
   "name": "@thinking-agents-lab-ai/tikner-agent-sdk",
-  "version": "0.0.2",
+  "version": "0.0.2-beta.1",
   "description": "TypeScript SDK for Tikner Code",
   "license": "MIT",
   "type": "module",
