@@ -1,23 +1,42 @@
 name: Publish to npm
 
+# A merge to main publishes the version in package.json, if npm does not have it yet.
+# A pre-release (0.0.2-beta.1) goes to the beta dist-tag, a release (0.0.2) to latest.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to publish (for example 0.0.2-beta.1)"
-        required: true
-        type: string
-      dist_tag:
-        description: "npm dist-tag (beta until the SDK is stable)"
-        required: true
-        type: string
-        default: beta
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      dist_tag: ${{ steps.check.outputs.dist_tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          case "$version" in
+            *-*) echo "dist_tag=beta" >> "$GITHUB_OUTPUT" ;;
+            *) echo "dist_tag=latest" >> "$GITHUB_OUTPUT" ;;
+          esac
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already on npm: nothing to publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -34,7 +53,7 @@ jobs:
       - run: npm run build
 
   publish:
-    needs: test
+    needs: [version, test]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: npm-publish
@@ -46,8 +65,6 @@ jobs:
           cache: npm
           registry-url: https://registry.npmjs.org
       - run: npm ci
-      - name: Update package version
-        run: npm version "${{ inputs.version }}" --no-git-tag-version
-      - run: npm publish --access public --tag "${{ inputs.dist_tag }}"
+      - run: npm publish --access public --tag "${{ needs.version.outputs.dist_tag }}"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
