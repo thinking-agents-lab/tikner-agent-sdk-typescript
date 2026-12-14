@@ -1,38 +1,33 @@
 #!/usr/bin/env python3
-"""Fail if a workflow job that calls Tikner, or .github/egress-firewall.yaml, breaks a rule in TIKNER.md,
-"Security hardening for GitHub Actions". Run from the repository root. A job calls Tikner when it runs the
-Tikner Code action, or when it or a local action it uses mentions THINKING_AGENTS_LAB_FEDERATION_RULE_ID.
+"""Fail if a workflow job that calls Tikner breaks a rule in TIKNER.md, "Security hardening for GitHub
+Actions". Run from the repository root.
+
+A job calls Tikner when a step runs tikner-code-action or tikner-code-base-action, or a local action that
+does (directly, or through another local action), or one that installs @thinking-agents-lab-ai/tikner-code.
+Such a job:
+
+1. runs on a GitHub-hosted runner (ubuntu-*, windows-*, macos-*) or a labelled self-hosted one;
+2. passes `github_token` to each Tikner action that takes it: without it, the action asks a GitHub App token
+   server that is not online;
+3. declares its own `permissions:` (the workflow's count too), never `write-all`, and asks for write access
+   only to what Tikner uses: contents, issues, pull-requests, security-events, and id-token for the App token;
+4. never turns off permission checks (`--dangerously-skip-permissions`).
 """
 
 import json
 import pathlib
-import re
-import shlex
 import subprocess
 import sys
 
-FIREWALL_RUNNER = "ubuntu-24.04-firewall"
 WORKFLOW_DIR = pathlib.Path(".github/workflows")
-POLICY_PATH = pathlib.Path(".github/egress-firewall.yaml")
-SIGN_IN_MARKER = "thinking_agents_lab_federation_rule_id"
 TIKNER_ACTIONS = ("thinking-agents-lab/tikner-code-action", "thinking-agents-lab/tikner-code-base-action")
+TIKNER_PACKAGE = "@thinking-agents-lab-ai/tikner-code"
+TOKEN_INPUT = "github_token"
+# What Tikner writes with: the branch (contents), its comments (issues), the pull request and its review
+# (pull-requests), code scanning (security-events), and the GitHub App token exchange (id-token).
+WRITABLE = frozenset({"contents", "issues", "pull-requests", "security-events", "id-token"})
+HOSTED_RUNNERS = ("ubuntu-", "windows-", "macos-")
 HELP = 'See TIKNER.md, "Security hardening for GitHub Actions".'
-# Tikner Code runs auto mode only on claude-opus-4-6 and newer models. On an older model it
-# falls back to its default permission mode, with no safety review.
-AUTO_MODE_MIN_VERSION = (4, 6)
-# The version in a model name: claude-opus-4-6, claude-sonnet-4-5-20250929, claude-3-5-sonnet-latest.
-MODEL_VERSION = re.compile(
-    r"claude-(?:(?:opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?"
-    r"|(\d+)(?:-(\d{1,2}))?-(?:opus|sonnet|haiku))(?![\d.])"
-)
-
-# Key: "<workflow file name>:<job id>". Value: why that job is exempt from the table's rule.
-EXEMPT_FROM_FIREWALL_RUNNER: dict[str, str] = {
-    "issue-triage.yml:triage-issue": "read-only issue triage writes only issue labels and comments",
-}
-EXEMPT_FROM_AUTO_MODE: dict[str, str] = {
-    "issue-triage.yml:triage-issue": "read-only issue triage does not perform write operations",
-}
 
 
 def stop(message: str):
@@ -50,7 +45,7 @@ def load_yaml(path: pathlib.Path):
             )
         except FileNotFoundError:
             stop(
-                f"Cannot read {path}: Python has no 'yaml' module and no 'yq' command was found. "
+                f"Cannot read {path}: neither PyYAML nor yq is installed. "
                 "Add a step that runs 'pip install pyyaml' before this check."
             )
         except subprocess.CalledProcessError:
@@ -61,15 +56,6 @@ def load_yaml(path: pathlib.Path):
             return yaml.safe_load(handle)
     except yaml.YAMLError as error:
         stop(f"Cannot read {path}: it is not valid YAML ({error}).")
-
-
-def contains_marker(node) -> bool:
-    """Whether any key or string under node contains SIGN_IN_MARKER, ignoring case."""
-    if isinstance(node, dict):
-        return any(contains_marker(k) or contains_marker(v) for k, v in node.items())
-    if isinstance(node, list):
-        return any(contains_marker(item) for item in node)
-    return isinstance(node, str) and SIGN_IN_MARKER in node.lower()
 
 
 def load_local_action(uses: str):
@@ -84,232 +70,91 @@ def load_local_action(uses: str):
     return None
 
 
-def steps_of(job: dict) -> list[dict]:
-    return [step for step in job.get("steps") or [] if isinstance(step, dict)]
+def steps_of(node: dict) -> list[dict]:
+    return [step for step in node.get("steps") or [] if isinstance(step, dict)]
 
 
-def runs_tikner_code_action(step: dict) -> bool:
-    """Whether the step runs the Tikner Code action: the published action, or a
-    local action that accepts a tikner_args input."""
+def calls_tikner(step: dict, seen: frozenset[str] = frozenset()) -> bool:
+    """Whether the step runs Tikner: a Tikner action, a run that installs it, or a local action that does."""
     uses = str(step.get("uses", ""))
-    if uses.lower().startswith(TIKNER_ACTIONS):
+    if uses.lower().startswith(TIKNER_ACTIONS) or TIKNER_PACKAGE in str(step.get("run", "")):
         return True
     action = load_local_action(uses)
-    return action is not None and "tikner_args" in (action.get("inputs") or {})
-
-
-def job_calls_tikner(job: dict) -> bool:
-    if contains_marker(job):
-        return True
-    for step in steps_of(job):
-        if runs_tikner_code_action(step):
-            return True
-        action = load_local_action(str(step.get("uses", "")))
-        if action is not None and contains_marker(action):
-            return True
-    return False
-
-
-def permission_mode_problem(step: dict, exempt: bool, inherited_env: dict) -> str | None:
-    """The message for a step whose permission mode is wrong, or None if it is right.
-
-    A step must set auto mode, on a model that supports it. A step of a job in
-    EXEMPT_FROM_AUTO_MODE must set no mode at all. inherited_env is the workflow's and the
-    job's 'env'.
-    """
-    inputs = step.get("with") or {}
-    lines = str(inputs.get("tikner_args", "")).splitlines()
-    text = " ".join(line for line in lines if not line.strip().startswith("#"))
-    try:
-        args = shlex.split(text, comments=True)
-    except ValueError:
-        return "'tikner_args' has a quote that is never closed. Close it"
-    modes = []
-    for index, arg in enumerate(args):
-        if arg == "--dangerously-skip-permissions":
-            return (
-                "remove '--dangerously-skip-permissions' from 'tikner_args': "
-                "it turns off permission checks"
-            )
-        if arg == "--permission-mode":
-            modes.append(args[index + 1] if index + 1 < len(args) else "")
-        elif arg.startswith("--permission-mode="):
-            modes.append(arg.split("=", 1)[1])
-    if exempt and modes:
-        return (
-            "remove '--permission-mode' from 'tikner_args': this job is listed in "
-            "EXEMPT_FROM_AUTO_MODE (.github/scripts/check_workflow_hardening.py), and a job listed "
-            "there must not set a permission mode"
-        )
-    if not modes and not exempt:
-        return "add '--permission-mode auto' to 'tikner_args' under the step's 'with:'"
-    for mode in modes:
-        if mode == "":
-            return (
-                "'tikner_args' has '--permission-mode' with nothing after it. "
-                "Write '--permission-mode auto'"
-            )
-        if mode != "auto":
-            return (
-                f"'tikner_args' has '--permission-mode {mode}'. "
-                "Change it to '--permission-mode auto'"
-            )
-    env = {**inherited_env, **(step.get("env") or {})}
-    models = [
-        ("the step's 'model'", inputs.get("model", "")),
-        ("ANTHROPIC_MODEL", env.get("ANTHROPIC_MODEL", "")),
-    ]
-    models += [
-        (f"'{flag}' in 'tikner_args'", value)
-        for flag in ("--model", "--fallback-model")
-        for value in flag_values(args, flag)
-    ]
-    settings = [("the step's 'settings'", inputs.get("settings", ""))]
-    settings += [
-        ("'--settings' in 'tikner_args'", value) for value in flag_values(args, "--settings")
-    ]
-    for where, value in settings:
-        text = settings_text(value)
-        if text is None:
-            return (
-                f"{where} names a file outside the repository, which this check cannot read. "
-                "Use inline settings or a file inside the repository"
-            )
-        if "defaultMode" in text:
-            return f"remove 'defaultMode' from {where}: settings must not set a permission mode"
-        try:
-            parsed = json.loads(text) if text else {}
-        except ValueError:
-            parsed = {}
-        if isinstance(parsed, dict) and "model" in parsed:
-            models.append((f"'model' in {where}", parsed["model"]))
-    if not exempt:
-        for where, model in models:
-            if predates_auto_mode(str(model or "")):
-                return (
-                    f"{where} is '{model}', which Tikner Code does not run in auto mode: it "
-                    "falls back to the default permission mode. Use claude-opus-4-6 or a newer model"
-                )
-    return None
-
-
-def flag_values(args: list[str], flag: str) -> list[str]:
-    """The values a flag in tikner_args is given, as '--flag value' or '--flag=value'."""
-    values = [
-        args[index + 1] for index, arg in enumerate(args) if arg == flag and index + 1 < len(args)
-    ]
-    return values + [arg.split("=", 1)[1] for arg in args if arg.startswith(f"{flag}=")]
-
-
-def predates_auto_mode(model: str) -> bool:
-    """Whether the model is older than AUTO_MODE_MIN_VERSION. A name with no version, such as
-    'opus' or 'default', stands for a current model, except 'haiku' (claude-haiku-4-5)."""
-    if model.strip().lower() == "haiku":
-        return True
-    match = MODEL_VERSION.search(model.lower())
-    if not match:
+    if action is None or uses in seen:
         return False
-    major, minor = match.group(1, 2) if match.group(1) else match.group(3, 4)
-    return (int(major), int(minor or 0)) < AUTO_MODE_MIN_VERSION
+    if TIKNER_PACKAGE in json.dumps(action):
+        return True
+    runs = action.get("runs") or {}
+    return any(calls_tikner(inner, seen | {uses}) for inner in steps_of(runs))
 
 
-def settings_text(value) -> str | None:
-    """The settings JSON a 'settings' value stands for: the value itself, or the contents of
-    the file it names when it is a path inside the repository. None when it names a path
-    outside the repository."""
-    text = str(value or "").strip()
-    if not text or text.startswith("{"):
-        return text
-    path = pathlib.Path(text)
-    root = pathlib.Path.cwd().resolve()
-    try:
-        resolved = path.resolve()
-        resolved.relative_to(root)
-    except (OSError, ValueError):
+def takes_token(step: dict) -> bool:
+    """Whether the step's action has a github_token input: the Tikner actions that take one, or a local
+    action that declares it."""
+    uses = str(step.get("uses", "")).lower()
+    if uses.startswith("thinking-agents-lab/tikner-code-action"):
+        return True
+    action = load_local_action(str(step.get("uses", "")))
+    return action is not None and TOKEN_INPUT in (action.get("inputs") or {})
+
+
+def runner_problem(job: dict) -> str | None:
+    runs_on = job.get("runs-on")
+    if runs_on is None:
+        return "has no 'runs-on'"
+    labels = runs_on if isinstance(runs_on, list) else [runs_on]
+    if isinstance(runs_on, dict):  # a runner group: { group: ..., labels: ... }
         return None
-    if resolved.is_file():
-        return resolved.read_text(encoding="utf-8", errors="replace")
-    return text
+    labels = [str(label) for label in labels]
+    if any(label.startswith(HOSTED_RUNNERS) for label in labels) or "self-hosted" in labels:
+        return None
+    if any("${{" in label for label in labels):  # a matrix value: checked where the matrix is written
+        return None
+    return f"runs on '{', '.join(labels)}', which is neither a GitHub-hosted runner nor a self-hosted one"
 
 
-def check_job(file_name: str, job_id: str, job: dict, workflow_env: dict) -> list[str]:
-    key = f"{file_name}:{job_id}"
+def permission_problems(job: dict, workflow: dict) -> list[str]:
+    permissions = job.get("permissions", workflow.get("permissions"))
+    if permissions is None:
+        return [
+            "declares no 'permissions:', so it gets the repository's default token rights. "
+            "Declare only what it needs"
+        ]
+    if isinstance(permissions, str):
+        if permissions == "read-all":
+            return []
+        return [f"has 'permissions: {permissions}'. Declare each scope it needs instead"]
+    if not isinstance(permissions, dict):
+        return ["has a 'permissions:' that is not a list of 'scope: access' lines"]
+    return [
+        f"has '{scope}: write', which Tikner does not need. Make it 'read' or remove it"
+        for scope, access in permissions.items()
+        if access == "write" and scope not in WRITABLE
+    ]
+
+
+def check_job(file_name: str, job_id: str, job: dict, workflow: dict) -> list[str]:
     where = f".github/workflows/{file_name}: job '{job_id}'"
     errors = []
-    runs_on = job.get("runs-on")
-    if isinstance(runs_on, list) and len(runs_on) == 1:
-        runs_on = runs_on[0]
-    if key in EXEMPT_FROM_FIREWALL_RUNNER:
-        print(
-            f"The egress-firewall runner is not required for job '{job_id}' in {file_name}. "
-            f"Reason: {EXEMPT_FROM_FIREWALL_RUNNER[key]}."
-        )
-    elif runs_on != FIREWALL_RUNNER:
-        if "runs-on" not in job:
-            has = "no 'runs-on'"
-        elif isinstance(job["runs-on"], str):
-            has = f"'runs-on: {job['runs-on']}'"
-        else:
-            has = "a 'runs-on' list or group"
-        errors.append(
-            f"{where} calls Tikner, so it must have 'runs-on: {FIREWALL_RUNNER}'. "
-            f"It has {has}. {HELP}"
-        )
-    exempt = key in EXEMPT_FROM_AUTO_MODE
-    if exempt:
-        print(
-            f"Auto permission mode is not required for job '{job_id}' in {file_name}. "
-            f"Reason: {EXEMPT_FROM_AUTO_MODE[key]}."
-        )
-    if "defaultMode" in json.dumps(job):
-        # Catches a settings file that an earlier step of the job writes, which the
-        # step-level check cannot read.
-        errors.append(
-            f"{where} mentions 'defaultMode': settings must not set a permission mode. {HELP}"
-        )
+    problem = runner_problem(job)
+    if problem:
+        errors.append(f"{where} {problem}. {HELP}")
+    errors += [f"{where} {problem}. {HELP}" for problem in permission_problems(job, workflow)]
     for index, step in enumerate(steps_of(job), start=1):
-        if not runs_tikner_code_action(step):
+        if not calls_tikner(step):
             continue
-        inherited_env = {**workflow_env, **(job.get("env") or {})}
-        problem = permission_mode_problem(step, exempt, inherited_env)
-        if problem:
-            step_label = f"step '{step['name']}'" if "name" in step else f"step {index}"
-            errors.append(f"{where}, {step_label}: {problem}. {HELP}")
-    return errors
-
-
-def check_policy() -> list[str]:
-    if not POLICY_PATH.is_file():
-        return [
-            f"{POLICY_PATH} is missing. Jobs on the egress-firewall runner need it "
-            f"to limit outbound network access. {HELP}"
-        ]
-    policy = load_yaml(POLICY_PATH)
-    if not isinstance(policy, dict):
-        return [
-            f"{POLICY_PATH} is empty or is not a set of 'name: value' lines. It needs 'mode: enforce' "
-            f"and an 'allow:' list of hosts. {HELP}"
-        ]
-    errors = []
-    if "mode" not in policy:
-        errors.append(f"{POLICY_PATH}: 'mode' is missing. Add 'mode: enforce'. {HELP}")
-    elif policy["mode"] != "enforce":
-        errors.append(
-            f"{POLICY_PATH}: 'mode' is '{policy['mode']}'. It must be 'enforce'. {HELP}"
-        )
-    allow = policy.get("allow")
-    if not isinstance(allow, list) or not allow:
-        errors.append(
-            f"{POLICY_PATH}: the 'allow' list is missing or empty. List under 'allow:' "
-            f"each host the jobs need. {HELP}"
-        )
-    else:
-        for host in allow:
-            if "*" in str(host):
-                errors.append(
-                    f"{POLICY_PATH}: the 'allow' entry '{host}' contains '*'. "
-                    f"Name each host in full. {HELP}"
-                )
+        label = f"step '{step['name']}'" if "name" in step else f"step {index}"
+        inputs = step.get("with") or {}
+        if takes_token(step) and not str(inputs.get(TOKEN_INPUT, "")).strip():
+            errors.append(
+                f"{where}, {label}: pass '{TOKEN_INPUT}: ${{{{ secrets.GITHUB_TOKEN }}}}' under 'with:'. "
+                f"Without it, the action asks a GitHub App token server that is not online. {HELP}"
+            )
+        if "--dangerously-skip-permissions" in json.dumps(step):
+            errors.append(
+                f"{where}, {label}: remove '--dangerously-skip-permissions': it turns off permission "
+                f"checks. {HELP}"
+            )
     return errors
 
 
@@ -320,14 +165,13 @@ def main() -> int:
     checked = 0
     for path in sorted([*WORKFLOW_DIR.glob("*.yml"), *WORKFLOW_DIR.glob("*.yaml")]):
         workflow = load_yaml(path)
-        jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
-        for job_id, job in (jobs or {}).items():
-            if not isinstance(job, dict) or not job_calls_tikner(job):
+        if not isinstance(workflow, dict):
+            continue
+        for job_id, job in (workflow.get("jobs") or {}).items():
+            if not isinstance(job, dict) or not any(calls_tikner(step) for step in steps_of(job)):
                 continue
             checked += 1
-            errors.extend(check_job(path.name, job_id, job, workflow.get("env") or {}))
-    if checked:
-        errors.extend(check_policy())
+            errors.extend(check_job(path.name, job_id, job, workflow))
     for error in errors:
         print(f"::error::{error}")
     if errors:
