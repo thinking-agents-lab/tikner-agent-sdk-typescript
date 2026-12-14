@@ -8,8 +8,8 @@ TypeScript SDK for running [Tikner Code](https://github.com/thinking-agents-lab/
 ## Install
 
 ```bash
-npm install -g @thinking-agents-lab-ai/tikner-code
-npm install @thinking-agents-lab-ai/tikner-agent-sdk
+npm install -g @thinking-agents-lab-ai/tikner-code@beta
+npm install @thinking-agents-lab-ai/tikner-agent-sdk@beta
 ```
 
 Tikner reaches the model through Tikner's proxy. Set `LITELLM_API_BASE` and `LITELLM_API_KEY`, or run `tikner login` once:
