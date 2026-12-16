@@ -12,14 +12,12 @@ npm install -g @thinking-agents-lab-ai/tikner-code@beta
 npm install @thinking-agents-lab-ai/tikner-agent-sdk@beta
 ```
 
-Tikner reaches the model through Tikner's proxy. Set `LITELLM_API_BASE` and `LITELLM_API_KEY`, or run `tikner login` once:
+Log in once with your Tikner key, or set it in the environment (in CI, for example):
 
 ```bash
-export LITELLM_API_BASE="https://your-litellm-proxy.example"
-export LITELLM_API_KEY="your-key"
-# or
-
 tikner login
+# or
+export THINKING_AGENTS_LAB_API_KEY="your-tikner-key"
 ```
 
 ## One-shot query
